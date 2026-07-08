@@ -7,6 +7,8 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 import qrcode from "qrcode-terminal";
 import pino from "pino";
+import { saveMessage } from "./memory.service.js";
+import { generateReply } from "./ai.service.js";
 
 // ESM has no __dirname, so we rebuild it from the module URL.
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -204,10 +206,44 @@ async function handleIncomingMessages({ messages, type }) {
 
     console.log(`📩 Message from ${remoteJid}: ${text}`);
 
-    // Placeholder reply. We'll swap this for an AI-generated response later.
-    const reply = `You said: "${text}"`;
+    // Remember the incoming message. Wrapped so a DB problem can never stop
+    // us from replying — memory is best-effort, the reply is not.
+    try {
+      await saveMessage({
+        jid: remoteJid,
+        role: "user",
+        content: text,
+        name: msg.pushName,
+        waMessageId: msg.key.id,
+      });
+    } catch (err) {
+      console.error("Could not save incoming message:", err.message);
+    }
+
+    // Ask Gemini for a reply, using the stored history (including the message
+    // we just saved) as memory. Show a "typing…" indicator while we wait, and
+    // fall back to a friendly message if the AI call fails — a hiccup should
+    // never leave the user without a response.
+    let reply;
+    try {
+      await sock.sendPresenceUpdate("composing", remoteJid).catch(() => {});
+      reply = await generateReply(remoteJid);
+    } catch (err) {
+      console.error("AI reply failed:", err.message);
+      reply =
+        "Sorry, I'm having trouble responding right now. Please try again in a moment.";
+    } finally {
+      await sock.sendPresenceUpdate("paused", remoteJid).catch(() => {});
+    }
 
     await sock.sendMessage(remoteJid, { text: reply });
+
+    // Remember our reply too, so future context includes both sides.
+    try {
+      await saveMessage({ jid: remoteJid, role: "assistant", content: reply });
+    } catch (err) {
+      console.error("Could not save outgoing message:", err.message);
+    }
   }
 }
 
